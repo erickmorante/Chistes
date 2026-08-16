@@ -11,7 +11,16 @@ Uso:
     python grifos_cercanos.py --radio 3000 --max 15
         Cambia el radio de búsqueda (metros) y el número de resultados.
 
-Datos de grifos obtenidos de OpenStreetMap (Overpass API).
+    python grifos_cercanos.py --ordenar precio
+        Ordena los grifos cercanos del más económico al más caro.
+
+    python grifos_cercanos.py --ordenar precio --combustible diesel
+        Ordena por precio de un combustible específico (ej. diesel, gnv, glp, 90, 95, 97).
+
+Datos de grifos y precios obtenidos de OpenStreetMap (Overpass API).
+Nota: los precios provienen de datos abiertos cargados por la comunidad de
+OpenStreetMap, por lo que no todos los grifos los reportan y pueden estar
+desactualizados.
 """
 
 import argparse
@@ -57,6 +66,53 @@ def distancia_haversine(lat1, lon1, lat2, lon2):
     return radio_tierra * c
 
 
+def extraer_precios(etiquetas):
+    """Extrae los precios de combustible reportados en las etiquetas de OSM.
+
+    OpenStreetMap no tiene un esquema oficial para precios de combustible,
+    pero algunos mapeadores usan claves como 'fuel:diesel:price' o
+    'fuel:octane_95:price'. Se buscan todas las claves que contengan
+    'price' (sin ser la moneda) y se emparejan con su etiqueta de moneda.
+    """
+    precios = {}
+    for clave, valor in etiquetas.items():
+        clave_lower = clave.lower()
+        if "price" not in clave_lower or clave_lower.endswith(":currency"):
+            continue
+        try:
+            precio = float(valor)
+        except ValueError:
+            continue
+
+        moneda = etiquetas.get(f"{clave}:currency", "")
+        etiqueta_combustible = (
+            clave.replace("fuel:", "").replace(":price", "").replace("_", " ")
+        )
+        precios[etiqueta_combustible] = {"valor": precio, "moneda": moneda}
+
+    return precios
+
+
+def precio_relevante(precios, combustible):
+    """Devuelve el precio más bajo entre los que coinciden con el combustible pedido."""
+    if not precios:
+        return None
+
+    if combustible:
+        coincidencias = {
+            etiqueta: info
+            for etiqueta, info in precios.items()
+            if combustible.lower() in etiqueta.lower()
+        }
+        if not coincidencias:
+            return None
+        precios = coincidencias
+
+    etiqueta_mas_barata = min(precios, key=lambda e: precios[e]["valor"])
+    info = precios[etiqueta_mas_barata]
+    return {"etiqueta": etiqueta_mas_barata, **info}
+
+
 def buscar_grifos(lat, lon, radio_metros):
     """Consulta la Overpass API por grifos (amenity=fuel) dentro del radio dado."""
     consulta = f"""
@@ -100,6 +156,7 @@ def buscar_grifos(lat, lon, radio_metros):
                 "lat": elat,
                 "lon": elon,
                 "distancia_m": distancia_haversine(lat, lon, elat, elon),
+                "precios": extraer_precios(etiquetas),
             }
         )
 
@@ -107,12 +164,15 @@ def buscar_grifos(lat, lon, radio_metros):
     return grifos
 
 
-def mostrar_resultados(grifos, max_resultados):
+def mostrar_resultados(grifos, max_resultados, ordenar_por_precio, combustible):
     if not grifos:
         print("No se encontraron grifos cercanos. Intenta aumentar el radio de búsqueda.")
         return
 
-    print(f"\nGrifos más cercanos ({min(len(grifos), max_resultados)} de {len(grifos)} encontrados):\n")
+    criterio = "más económicos" if ordenar_por_precio else "más cercanos"
+    print(f"\nGrifos {criterio} ({min(len(grifos), max_resultados)} de {len(grifos)} encontrados):\n")
+
+    hay_mas_economico_marcado = False
     for i, grifo in enumerate(grifos[:max_resultados], start=1):
         distancia_km = grifo["distancia_m"] / 1000
         linea = f"{i}. {grifo['nombre']}"
@@ -122,9 +182,28 @@ def mostrar_resultados(grifos, max_resultados):
         print(linea)
         if grifo["direccion"]:
             print(f"   Dirección: {grifo['direccion']}")
+
+        relevante = precio_relevante(grifo["precios"], combustible)
+        if relevante:
+            texto_precio = f"   Precio {relevante['etiqueta']}: {relevante['valor']:.2f}"
+            if relevante["moneda"]:
+                texto_precio += f" {relevante['moneda']}"
+            if ordenar_por_precio and not hay_mas_economico_marcado:
+                texto_precio += "  💰 (el más económico)"
+                hay_mas_economico_marcado = True
+            print(texto_precio)
+        elif combustible:
+            print(f"   Sin dato de precio de '{combustible}' en OpenStreetMap.")
+
         print(f"   Coordenadas: {grifo['lat']:.5f}, {grifo['lon']:.5f}")
         print(f"   Mapa: https://www.openstreetmap.org/?mlat={grifo['lat']}&mlon={grifo['lon']}#map=18/{grifo['lat']}/{grifo['lon']}")
         print()
+
+    if ordenar_por_precio and not hay_mas_economico_marcado:
+        print(
+            "Ningún grifo cercano tiene datos de precio en OpenStreetMap; "
+            "se muestran solo ordenados por distancia.\n"
+        )
 
 
 def main():
@@ -139,6 +218,14 @@ def main():
     parser.add_argument(
         "--max", type=int, default=10, dest="max_resultados",
         help="Número máximo de grifos a mostrar (por defecto 10)."
+    )
+    parser.add_argument(
+        "--ordenar", choices=["distancia", "precio"], default="distancia",
+        help="Ordenar resultados por distancia (por defecto) o por precio (más económico primero)."
+    )
+    parser.add_argument(
+        "--combustible", default=None,
+        help="Filtra el precio a un tipo de combustible (ej. diesel, gnv, glp, 90, 95, 97)."
     )
     args = parser.parse_args()
 
@@ -161,7 +248,15 @@ def main():
         print(f"Error al consultar los grifos cercanos: {error}")
         sys.exit(1)
 
-    mostrar_resultados(grifos, args.max_resultados)
+    ordenar_por_precio = args.ordenar == "precio"
+    if ordenar_por_precio:
+        def clave_precio(grifo):
+            relevante = precio_relevante(grifo["precios"], args.combustible)
+            return (relevante is None, relevante["valor"] if relevante else 0)
+
+        grifos.sort(key=clave_precio)
+
+    mostrar_resultados(grifos, args.max_resultados, ordenar_por_precio, args.combustible)
 
 
 if __name__ == "__main__":
